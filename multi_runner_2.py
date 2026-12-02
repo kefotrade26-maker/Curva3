@@ -56,10 +56,12 @@ from main_runner import (
     HISTORY_DIR,
     PLATFORM_FRAME_FILE,
     _candle_utc_epoch,
-    _write_csv,
-    _write_hst,
+    _csv_path,
+    _hst_path,
+    _get_offset_seconds,
     _period_min,
 )
+from candle_writer import CandleWriter, HISTORY_CANDLES
 
 # ═════════════════════════════════════════════════════════════════════════════
 # Tunables (all in one place — no magic numbers elsewhere)
@@ -80,6 +82,23 @@ TELEMETRY_EVENTS_SHOW = 15       # events exposed in telemetry payload
 TELEMETRY_HEARTBEAT   = 3.0      # max seconds between telemetry writes
 STALL_REBUILD_MIN_GAP = 120.0    # min seconds between forced stall rebuilds
 PLATFORM_FRAME_MAX_AGE = 120.0   # measure the platform clock only while live
+PLATFORM_CLOCK_TTL = 180.0      # accept a recent live platform-clock sample
+
+
+def _platform_now_epoch() -> int:
+    """Estimate current raw platform epoch from its latest live candle sample."""
+    now = time.time()
+    try:
+        with open(PLATFORM_FRAME_FILE, "r", encoding="utf-8") as stream:
+            frame = json.load(stream)
+        latest = float(frame["latest_candle_ts"])
+        measured = float(frame["measured_at"])
+        age = now - measured
+        if 0 <= age <= PLATFORM_CLOCK_TTL and latest > 0:
+            return int(latest + age)
+    except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
+        pass
+    return int(now)
 
 # Gap repair (background job on the engine's own socket — never on the chart request)
 GAP_REPAIR_ENABLED = True
@@ -97,7 +116,7 @@ _ASSET_NAME_RE = re.compile(r"^[A-Za-z0-9#_-]{1,64}$")
 
 class AssetState:
     __slots__ = (
-        "asset", "_get_digits", "candles",
+        "asset", "_get_digits", "candles", "writer",
         "_last_write", "_last_closed_sig",
         "tick_count", "last_tick_mono", "last_price",
         "added_at",
@@ -108,6 +127,19 @@ class AssetState:
         self._get_digits = get_digits_fn
 
         self.candles: dict = {}
+        self.writer = CandleWriter(
+            asset,
+            _csv_path(asset),
+            _hst_path(asset),
+            timeframe=TIMEFRAME,
+            window=HISTORY_CANDLES,
+            offset_fn=_get_offset_seconds,
+            digits_fn=lambda: self._get_digits(self.asset),
+            min_write_interval=WRITE_INTERVAL,
+            include_forming=True,
+            now_fn=_platform_now_epoch,
+            log=lambda message: print(message, flush=True),
+        )
         self._last_write = 0.0
         self._last_closed_sig: Optional[tuple] = None
 
@@ -119,18 +151,33 @@ class AssetState:
     def seed(self, history: list) -> None:
         self.candles.clear()
         self.candles.update({c.timestamp: c for c in history})
+        seed_info = self.writer.seed(history)
+        for restored_bar in self.writer.bars.values():
+            if not restored_bar.synthetic:
+                self.candles.setdefault(restored_bar.timestamp, restored_bar)
         if history:
             latest = max(history, key=lambda c: c.timestamp)
             self.last_price = latest.close
+        print(
+            f"[{self.asset}] candle writer seeded: "
+            f"{seed_info['candles']}/{HISTORY_CANDLES} bars, "
+            f"{seed_info['filled']} synthetic, "
+            f"{seed_info['restored']} restored from CSV",
+            flush=True,
+        )
 
     def merge(self, batch: list) -> None:
         """Merge a batch of candles (used on rebuild — no disk write)."""
+        if not batch:
+            return
+        self.writer.merge(batch)
         for c in batch:
             if c.timestamp in self.candles:
                 ex = self.candles[c.timestamp]
                 ex.high = max(ex.high, c.high)
                 ex.low = min(ex.low, c.low)
                 ex.close = c.close
+                ex.volume = max(ex.volume or 0, c.volume or 0)
             else:
                 self.candles[c.timestamp] = c
 
@@ -142,6 +189,7 @@ class AssetState:
         if not received:
             return
 
+        self.writer.merge(received)
         for c in received:
             self.last_price = c.close
             if c.timestamp in self.candles:
@@ -170,40 +218,23 @@ class AssetState:
         if not self.candles:
             return
 
-        now_mono = time.monotonic()
-        if not force and (now_mono - self._last_write) < WRITE_INTERVAL:
-            return
+        # Keep the in-memory dispatch cache bounded independently of the
+        # canonical 400-bar persistence window.
+        if len(self.candles) > MAX_CANDLES:
+            for key in sorted(self.candles)[:-MAX_CANDLES]:
+                del self.candles[key]
 
-        ordered = sorted(self.candles.values(), key=lambda c: c.timestamp)
-
-        if ordered:
-            current_bucket = (int(time.time()) // TIMEFRAME) * TIMEFRAME
-            latest_bucket = (
-                _candle_utc_epoch(ordered[-1]) // TIMEFRAME
-            ) * TIMEFRAME
-            if latest_bucket == current_bucket and len(ordered) > 1:
-                ordered = ordered[:-1]
-
-        if not ordered:
-            return
-
-        sig = (
-            self.asset,
-            _candle_utc_epoch(ordered[-1]),
-            ordered[-1].close,
-            len(ordered),
-        )
-        if not force and sig == self._last_closed_sig:
+        ok = self.writer.write(force=force)
+        if ok:
             self._last_write = time.monotonic()
-            return
-
-        digits = self._get_digits(self.asset)
-        ok_csv = _write_csv(self.asset, ordered)
-        ok_hst = _write_hst(self.asset, ordered, digits)
-
-        if ok_csv and ok_hst:
-            self._last_write = time.monotonic()
-            self._last_closed_sig = sig
+            self._last_closed_sig = (
+                self.asset,
+                len(self.writer.bars),
+                self.writer.revision,
+            )
+        elif self.writer.failed_writes:
+            # A throttled/no-change write is not an error; expose only real failures.
+            pass
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -277,6 +308,7 @@ class MultiRunner:
             )
             assets_info[asset] = {
                 "candles_count": len(st.candles),
+                "writer": st.writer.check(),
                 "tick_count": st.tick_count,
                 "tick_age_sec": tick_age,
                 "last_price": st.last_price,
@@ -328,11 +360,17 @@ class MultiRunner:
             return
 
         now = time.time()
-        # Only measure while the stream is live: a closed market would make the
-        # newest candle look like a time-frame change.
-        if abs(now - latest) > PLATFORM_FRAME_MAX_AGE:
+        now_mono = time.monotonic()
+        # Determine liveness from the stream, not from comparing a broker-clock
+        # timestamp with the device's UTC clock (they may differ by hours).
+        stream_live = any(
+            state.last_tick_mono > 0
+            and (now_mono - state.last_tick_mono) <= PLATFORM_FRAME_MAX_AGE
+            for state in self.states.values()
+        )
+        if not stream_live or abs(now - latest) > (6 * 3600):
             return
-        # Candle edges are minute-aligned, so round the skew to whole minutes.
+        # Candle edges are minute-aligned, so round the measured skew.
         skew = int(round((latest - now) / 60.0)) * 60
         tmp = PLATFORM_FRAME_FILE + ".tmp"
         try:
@@ -415,14 +453,17 @@ class MultiRunner:
                     current = self.states.get(asset)
                     if current is None:
                         return
+                    repaired_candles = []
                     for candle in history:
                         stamp = _candle_utc_epoch(candle)
                         # Never touch the newest (possibly forming) candle.
                         if stamp >= newest or stamp in current.candles:
                             continue
                         current.candles[stamp] = candle
+                        repaired_candles.append(candle)
                         added += 1
                     if added:
+                        current.writer.merge(repaired_candles)
                         current.save(force=True)
 
                 if added:
@@ -585,6 +626,9 @@ class MultiRunner:
                 return
             print(f"[{asset}] 🛑 removing")
             self._push_event("info", f"Stopped asset: {asset}")
+            state = self.states.get(asset)
+            if state is not None:
+                state.save(force=True)
             self.states.pop(asset, None)
             try:
                 self.client.unsubscribe_asset(asset)
@@ -635,6 +679,10 @@ class MultiRunner:
         last_write = 0.0
         while not self._stop.is_set():
             try:
+                # Retry dirty candle writes after the one-second throttle;
+                # this prevents a lone late update from remaining memory-only.
+                for state in list(self.states.values()):
+                    state.save()
                 current = self._telemetry_hash()
                 now = time.monotonic()
                 if (
@@ -957,3 +1005,5 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         print("\n👋 Stopped.")
         sys.exit(0)
+
+# CURVA3_CANDLE_WRITER_INTEGRATION_V1
