@@ -1,0 +1,521 @@
+diff --git a/.gitignore b/.gitignore
+new file mode 100644
+index 0000000..2792e8a
+--- /dev/null
++++ b/.gitignore
+@@ -0,0 +1,21 @@
++# ── Secrets ───────────────────────────────────────────────────────────────────
++# Pocket Option session cookies exported from the browser. Never commit this:
++# anyone who has it can act as the account owner. Export a fresh one locally.
++session.har
++session*.har
++*.har
++
++# ── Runtime state ─────────────────────────────────────────────────────────────
++run/
++logs/
++*.tmp
++*.gap-repair.tmp
++__pycache__/
++*.pyc
++platform_frame.json
++mt4_server_time.txt
++bridge_telemetry.json
++
++# ── Backups/scratch ───────────────────────────────────────────────────────────
++*.backup
++_KOVEER_BACKUP_*/
+diff --git a/chart.html b/chart.html
+index 370a952..e3f6958 100644
+--- a/chart.html
++++ b/chart.html
+@@ -278,7 +278,8 @@ header {
+         const last = historicalData[historicalData.length - 1];
+         const timeStr = new Date(last.time * 1000).toLocaleTimeString('en-GB', { hour12: false });
+         const recovered = Number(data.recovered_candles || 0);
+-        setStatus(`🟢 ${requestedAsset} | ${historicalData.length} candles | Last: ${last.close} | ${timeStr}${recovered ? ` | recovered ${recovered}` : ''}`, '#22c55e');
++        const gaps = Number(data.gaps || 0);
++        setStatus(`🟢 ${requestedAsset} | ${historicalData.length} candles | Last: ${last.close} | ${timeStr}${recovered ? ` | recovered ${recovered}` : ''}${gaps ? ` | ⚠️ gaps ${gaps}` : ''}`, gaps ? '#f59e0b' : '#22c55e');
+       } catch (e) {
+         // Aborts and stale requests are expected during asset switching.
+         if (e.name === 'AbortError' || !isCurrentRequest(requestId, requestedAsset)) return;
+diff --git a/chart_api.py b/chart_api.py
+index 8a3d4e5..5b6f148 100644
+--- a/chart_api.py
++++ b/chart_api.py
+@@ -54,6 +54,11 @@ _RECOVERY_LOCK = threading.Lock()
+ _TIMEFRAME_SECONDS = 60
+ _RECOVERY_CANDLE_LIMIT = 500
+ 
++# Gap repair belongs to the engine (multi_runner_2._gap_loop), which already
++# holds the live socket. Leave this False so a chart request never opens a
++# second connection or blocks on the recovery lock.
++RECOVER_ON_REQUEST = False
++
+ 
+ def _valid_asset_name(asset: str) -> bool:
+     return bool(
+@@ -438,6 +443,22 @@ async def _fetch_real_candles_from_po(
+                 )
+ 
+ 
++def _gap_summary(candles: dict[int, dict]) -> dict:
++    """Report missing minutes without repairing anything."""
++    times = sorted(candles)
++    if len(times) < 3:
++        return {"count": 0, "ranges": []}
++
++    # The newest candle may still be forming; it cannot reveal a gap.
++    closed = times[:-1]
++    ranges = [
++        [previous + _TIMEFRAME_SECONDS, current - _TIMEFRAME_SECONDS]
++        for previous, current in zip(closed, closed[1:])
++        if current - previous > _TIMEFRAME_SECONDS
++    ]
++    return {"count": len(ranges), "ranges": ranges[:10]}
++
++
+ def _find_gaps(
+     sorted_times: list[int],
+ ) -> list[tuple[int, int]]:
+@@ -718,9 +739,12 @@ def api_chart_data():
+ 
+     candles_dict = _load_csv(csv_file)
+ 
++    # Report gaps; never repair them inside a chart request.
++    gaps = _gap_summary(candles_dict)
++
+     recovered = 0
+ 
+-    if not only_last and len(candles_dict) > 1:
++    if RECOVER_ON_REQUEST and not only_last and len(candles_dict) > 1:
+         recovered = _recover_gaps(
+             asset,
+             candles_dict,
+@@ -739,6 +763,8 @@ def api_chart_data():
+         "digits": digits,
+         "candles": sorted_candles,
+         "recovered_candles": recovered,
++        "gaps": gaps["count"],
++        "gap_ranges": gaps["ranges"],
+     })
+ 
+ 
+diff --git a/diagnose.py b/diagnose.py
+index c1fc731..6c86af3 100644
+--- a/diagnose.py
++++ b/diagnose.py
+@@ -6,7 +6,14 @@ import os
+ import time
+ 
+ _here = os.path.dirname(os.path.abspath(__file__))
+-TELEMETRY_FILE = os.path.join(_here, "MQL4", "Files", "bridge_telemetry.json")
++
++# Resolve the telemetry path through main_runner so this tool reads exactly the
++# same file the engine writes, instead of a hard-coded MQL4/Files guess.
++try:
++    from main_runner import FILES_DIR
++    TELEMETRY_FILE = os.path.join(FILES_DIR, "bridge_telemetry.json")
++except Exception:
++    TELEMETRY_FILE = os.path.join(_here, "Files", "bridge_telemetry.json")
+ RUNNER_LOG = os.path.join(_here, "logs", "runner.log")
+ REPORT_FILE = os.path.join(_here, "logs", "diagnose_report.log")
+ 
+diff --git a/main_runner.py b/main_runner.py
+index 84c6ca3..ee8bb18 100644
+--- a/main_runner.py
++++ b/main_runner.py
+@@ -14,6 +14,7 @@ from __future__ import annotations
+ 
+ import calendar
+ import csv
++import json
+ import os
+ import re
+ import struct
+@@ -29,8 +30,14 @@ INITIAL_CANDLES = 400
+ MT4_TERMINAL_DIR = r""
+ MT4_SERVER_NAME = "MetaQuotes-Demo"
+ 
+-AUTO_OFFSET = False
+-TIME_OFFSET_HOURS = 0
++# Time synchronisation (automatic).
++# Raw platform candle timestamps must end up on the same clock as the MT4
++# server. Two independent sources decide that:
++#   mt4_server_time.txt   written by the EA (UTC + server offset) -> exact
++#   platform_frame.json   written by multi_runner_2 (frame of the raw stamps)
++# AUTO_OFFSET=False restores the old fixed behaviour using TIME_OFFSET_HOURS.
++AUTO_OFFSET = True
++TIME_OFFSET_HOURS = None      # None = automatic; a number = hard override
+ 
+ WATCHDOG_INTERVAL = 30
+ SILENCE_THRESHOLD = 25
+@@ -71,6 +78,7 @@ else:
+     FILES_DIR = os.path.join(BASE_DIR, "MQL4", "Files")
+ HISTORY_ROOT = os.path.join(BASE_DIR, "history")
+ SERVER_TIME_FILE = os.path.join(FILES_DIR, "mt4_server_time.txt")
++PLATFORM_FRAME_FILE = os.path.join(FILES_DIR, "platform_frame.json")
+ 
+ os.makedirs(FILES_DIR, exist_ok=True)
+ 
+@@ -142,55 +150,122 @@ def _hst_path(asset: str) -> str | None:
+ # TIMEZONE (with drift protection)
+ # ═════════════════════════════════════════════════════════════════════════════
+ 
+-_offset_cache = {"value": None, "at": 0.0, "confirmed": None}
++_offset_cache = {"value": None, "at": 0.0, "source": "default", "confirmed": None}
+ OFFSET_CACHE_TTL = 60
+-OFFSET_DRIFT_TOLERANCE = 30   # seconds
++OFFSET_DRIFT_TOLERANCE = 30   # seconds of jitter to ignore
++PLATFORM_FRAME_TTL = 900      # trust a platform-frame measurement for 15 min
++SERVER_TIME_TTL = 180         # trust the EA time file for 3 min
++OFFSET_MAX_SECONDS = 6 * 3600
++BROKER_BASE_OFFSET_HOURS = 2  # MetaQuotes-Demo clock: EET = UTC+2
+ 
+ 
+-def _read_offset_seconds() -> int:
+-    """
+-    Read MT4 server offset with two safety checks:
+-      1. Reject implausible values (more than 1h from expected).
+-      2. Reject large jumps (>30s) from last confirmed.
+-    Prevents chart-wide timestamp drift when mt4_server_time.txt
+-    is stale or briefly wrong.
+-    """
+-    expected = int(TIME_OFFSET_HOURS * 3600)
++def _broker_dst_offset(utc_ts: float) -> int:
++    """Broker clock including daylight saving: +2 in winter, +3 in summer."""
++    import datetime as _dt
++
++    year = _dt.datetime.utcfromtimestamp(utc_ts).year
++
++    def last_sunday_utc(month: int) -> float:
++        last = _dt.date(year, month, calendar.monthrange(year, month)[1])
++        last -= _dt.timedelta(days=(last.weekday() + 1) % 7)
++        return calendar.timegm(
++            _dt.datetime(last.year, last.month, last.day, 1, 0, 0).timetuple()
++        )
++
++    summer_start = last_sunday_utc(3)
++    summer_end = last_sunday_utc(10)
++    base = BROKER_BASE_OFFSET_HOURS * 3600
++    return base + (3600 if summer_start <= utc_ts < summer_end else 0)
++
++
++def _platform_frame_skew():
++    """Seconds between the raw platform candle clock and UTC (None if unknown)."""
++    try:
++        with open(PLATFORM_FRAME_FILE, "r") as f:
++            data = json.load(f)
++        skew = float(data["skew_sec"])
++        measured_at = float(data["measured_at"])
++    except (OSError, ValueError, TypeError, KeyError):
++        return None
++    if abs(time.time() - measured_at) > PLATFORM_FRAME_TTL:
++        return None
++    if abs(skew) > OFFSET_MAX_SECONDS:
++        return None
++    return skew
+ 
++
++def _mt4_server_offset():
++    """UTC offset of the MT4 server from the EA time file (None if stale/missing)."""
+     try:
+         with open(SERVER_TIME_FILE, "r") as f:
+             server_epoch = int(f.read().strip())
+-    except Exception:
+-        return _offset_cache["confirmed"] or expected
+-
+-    diff = server_epoch - int(time.time())
++        if abs(time.time() - os.path.getmtime(SERVER_TIME_FILE)) > SERVER_TIME_TTL:
++            return None
++    except (OSError, ValueError):
++        return None
++    offset = server_epoch - int(time.time())
++    if abs(offset) > OFFSET_MAX_SECONDS:
++        return None
++    return offset
+ 
+-    # 1. Sanity: must be within ±1h of expected
+-    if abs(diff - expected) > 3600:
+-        return _offset_cache["confirmed"] or expected
+ 
+-    # 2. Stability: don't allow big jumps
+-    confirmed = _offset_cache["confirmed"]
+-    if confirmed is not None and abs(diff - confirmed) > OFFSET_DRIFT_TOLERANCE:
+-        return confirmed
++def _resolve_offset_seconds():
++    """
++    Correction added to raw platform stamps so CSV/HST carry MT4 server time.
+ 
+-    _offset_cache["confirmed"] = diff
+-    return diff
++    platform stamps already on the broker clock (|skew| >= 30 min) -> 0
++    platform stamps on UTC                                        -> broker clock
++    EA server time available                                      -> exact match
++    nothing measured yet (first start)                            -> 0
++    """
++    skew = _platform_frame_skew()
++    server = _mt4_server_offset()
++
++    if skew is not None:
++        if server is not None:
++            return server - int(round(skew)), "ea+platform"
++        if abs(skew) >= 1800:
++            return 0, "platform"
++        if abs(skew) <= 90:
++            return _broker_dst_offset(time.time()), "dst"
++        # Ambiguous (e.g. the market was closed for a while): keep today's
++        # behaviour instead of shifting every stored candle by a guess.
++        return 0, "ambiguous"
++    if server is not None:
++        return server, "ea"
++    return 0, "default"
+ 
+ 
+ def _get_offset_seconds() -> int:
+     if not AUTO_OFFSET:
++        return int((TIME_OFFSET_HOURS or 0) * 3600)
++    if TIME_OFFSET_HOURS is not None:
+         return int(TIME_OFFSET_HOURS * 3600)
++
+     now = time.monotonic()
+     if (
+         now - _offset_cache["at"] < OFFSET_CACHE_TTL
+         and _offset_cache["value"] is not None
+     ):
+         return _offset_cache["value"]
+-    val = _read_offset_seconds()
+-    _offset_cache["value"] = val
++
++    value, source = _resolve_offset_seconds()
++    confirmed = _offset_cache["confirmed"]
++    # Ignore sub-minute jitter, but accept a real frame change (e.g. DST).
++    if confirmed is not None and 0 < abs(value - confirmed) <= OFFSET_DRIFT_TOLERANCE:
++        value = confirmed
++    else:
++        _offset_cache["confirmed"] = value
++
++    _offset_cache["value"] = value
+     _offset_cache["at"] = now
+-    return val
++    _offset_cache["source"] = source
++    return value
++
++
++def _offset_source() -> str:
++    """Which source decided the current offset (for logs/diagnostics)."""
++    return _offset_cache.get("source") or "default"
+ 
+ 
+ def _candle_utc_epoch(candle) -> int:
+diff --git a/multi_runner_2.py b/multi_runner_2.py
+index 36959e4..623ea76 100644
+--- a/multi_runner_2.py
++++ b/multi_runner_2.py
+@@ -54,6 +54,7 @@ from main_runner import (
+     WATCHDOG_INTERVAL,
+     FILES_DIR,
+     HISTORY_DIR,
++    PLATFORM_FRAME_FILE,
+     _candle_utc_epoch,
+     _write_csv,
+     _write_hst,
+@@ -78,6 +79,14 @@ EVENTS_KEEP           = 30       # ring-buffer size for event log
+ TELEMETRY_EVENTS_SHOW = 15       # events exposed in telemetry payload
+ TELEMETRY_HEARTBEAT   = 3.0      # max seconds between telemetry writes
+ STALL_REBUILD_MIN_GAP = 120.0    # min seconds between forced stall rebuilds
++PLATFORM_FRAME_MAX_AGE = 120.0   # measure the platform clock only while live
++
++# Gap repair (background job on the engine's own socket — never on the chart request)
++GAP_REPAIR_ENABLED = True
++GAP_CHECK_INTERVAL = 60.0    # seconds between gap scans
++GAP_SCAN_CANDLES   = 600     # how many recent candles are inspected
++GAP_FETCH_COUNT    = 600     # candles requested from the platform when repairing
++GAP_MIN_AGE        = 180.0   # ignore gaps the live stream may still fill
+ 
+ # Same asset-name rule as dashboard_server_2.py
+ _ASSET_NAME_RE = re.compile(r"^[A-Za-z0-9#_-]{1,64}$")
+@@ -271,6 +280,7 @@ class MultiRunner:
+                 "tick_count": st.tick_count,
+                 "tick_age_sec": tick_age,
+                 "last_price": st.last_price,
++                "gaps_open": len(self._mature_gaps(st)[0]),
+                 "digits": (
+                     self.client.get_digits(asset) if self.client else 5
+                 ),
+@@ -300,6 +310,152 @@ class MultiRunner:
+         except OSError:
+             pass
+ 
++        self._write_platform_frame()
++
++    def _write_platform_frame(self) -> None:
++        """Record which clock the raw platform candles use.
++
++        main_runner turns this measurement into the CSV/HST time offset, so the
++        bridge no longer relies on a hand-written TIME_OFFSET_HOURS constant.
++        """
++        latest = None
++        for state in self.states.values():
++            if not state.candles:
++                continue
++            stamp = max(_candle_utc_epoch(c) for c in state.candles.values())
++            latest = stamp if latest is None else max(latest, stamp)
++        if latest is None:
++            return
++
++        now = time.time()
++        # Only measure while the stream is live: a closed market would make the
++        # newest candle look like a time-frame change.
++        if abs(now - latest) > PLATFORM_FRAME_MAX_AGE:
++            return
++        # Candle edges are minute-aligned, so round the skew to whole minutes.
++        skew = int(round((latest - now) / 60.0)) * 60
++        tmp = PLATFORM_FRAME_FILE + ".tmp"
++        try:
++            with open(tmp, "w", encoding="utf-8") as f:
++                json.dump({
++                    "skew_sec": skew,
++                    "latest_candle_ts": latest,
++                    "measured_at": now,
++                    "assets": len(self.states),
++                }, f)
++            os.replace(tmp, PLATFORM_FRAME_FILE)
++        except OSError:
++            pass
++
++    # ── gap detection / repair ────────────────────────────────────────────
++
++    @staticmethod
++    def _gap_ranges(times: list) -> list:
++        """(last_present, next_present) for every missing minute in `times`."""
++        return [
++            (previous, current)
++            for previous, current in zip(times, times[1:])
++            if current - previous > TIMEFRAME
++        ]
++
++    def _mature_gaps(self, state) -> tuple:
++        """Open gaps in the recent closed range, plus the newest stamp.
++
++        The newest candle may still be forming, so it is excluded. Gaps whose
++        end sits closer than GAP_MIN_AGE to the newest stamp are skipped: the
++        live stream can still fill those.
++        """
++        times = sorted(_candle_utc_epoch(c) for c in state.candles.values())
++        if len(times) < 4:
++            return [], (times[-1] if times else 0)
++        newest = times[-1]
++        closed = times[:-1][-GAP_SCAN_CANDLES:]
++        gaps = [
++            gap for gap in self._gap_ranges(closed)
++            if (newest - gap[1]) >= GAP_MIN_AGE
++        ]
++        return gaps, newest
++
++    async def _repair_gaps_once(self) -> None:
++        client = self.client
++        if client is None or not client.is_connected():
++            return
++        for asset in list(self.states.keys()):
++            try:
++                await self._repair_asset_gaps(asset, client)
++            except asyncio.CancelledError:
++                raise
++            except Exception as e:
++                print(f"[{asset}] ⚠️  gap repair: {e!r}")
++                self._push_event("warn", f"{asset} gap repair failed: {e!r}")
++
++    async def _repair_asset_gaps(self, asset: str, client) -> None:
++        state = self.states.get(asset)
++        if state is None:
++            return
++
++        gaps, newest = self._mature_gaps(state)
++        if not gaps or not newest:
++            return
++
++        span = newest - (min(g[0] for g in gaps) + TIMEFRAME)
++        count = min(GAP_FETCH_COUNT, max(INITIAL_CANDLES, span // TIMEFRAME + 60))
++        print(f"[{asset}] 🩹 {len(gaps)} gap(s) — requesting {count} candles")
++
++        async with self._reseed_sem:
++            history = await client.get_candles(asset, TIMEFRAME, count)
++            try:
++                if not history:
++                    print(f"[{asset}] ⚠️  gap repair: platform returned no history")
++                    self._push_event("warn", f"{asset} gap repair: no history returned")
++                    return
++
++                added = 0
++                async with self._get_asset_lock(asset):
++                    current = self.states.get(asset)
++                    if current is None:
++                        return
++                    for candle in history:
++                        stamp = _candle_utc_epoch(candle)
++                        # Never touch the newest (possibly forming) candle.
++                        if stamp >= newest or stamp in current.candles:
++                            continue
++                        current.candles[stamp] = candle
++                        added += 1
++                    if added:
++                        current.save(force=True)
++
++                if added:
++                    print(f"[{asset}] ✅ gap repair restored {added} candle(s)")
++                    self._push_event("ok", f"{asset} gap repair: +{added} candles")
++                else:
++                    print(f"[{asset}] ℹ️  gap repair found nothing new for {len(gaps)} gap(s)")
++                    self._push_event("warn", f"{asset}: {len(gaps)} gap(s) still open")
++            finally:
++                # get_candles() leaves the live handoff buffered.
++                try:
++                    client.activate_live(asset)
++                except Exception as activate_error:
++                    print(f"[{asset}] ⚠️  activate_live after repair: {activate_error!r}")
++                await asyncio.sleep(RESEED_GAP)
++
++    async def _gap_loop(self) -> None:
++        if not GAP_REPAIR_ENABLED:
++            return
++        while not self._stop.is_set():
++            try:
++                await asyncio.wait_for(self._stop.wait(), timeout=GAP_CHECK_INTERVAL)
++            except asyncio.TimeoutError:
++                pass
++            if self._stop.is_set():
++                return
++            try:
++                await self._repair_gaps_once()
++            except asyncio.CancelledError:
++                raise
++            except Exception as e:
++                print(f"⚠️  gap loop: {e!r}")
++
+     # ── stream dispatcher ──────────────────────────────────────────────────
+ 
+     def _on_stream(self, envelope) -> None:
+@@ -745,6 +901,7 @@ class MultiRunner:
+             asyncio.create_task(self._watchdog(),     name="watchdog"),
+             asyncio.create_task(self._sync_loop(),    name="sync"),
+             asyncio.create_task(self._telemetry_loop(), name="telemetry"),
++            asyncio.create_task(self._gap_loop(),       name="gaps"),
+         ]
+ 
+         try:
+diff --git a/po_auth.py b/po_auth.py
+index 47fec83..e0aeaf8 100644
+--- a/po_auth.py
++++ b/po_auth.py
+@@ -30,8 +30,8 @@ _CACHE = {
+ }
+ _CACHE_TTL = 300
+ 
+-HAR_WARN_AGE_HOURS = 12
+-HAR_REJECT_AGE_HOURS = 24
++HAR_WARN_AGE_HOURS = 4
++HAR_REJECT_AGE_HOURS = 8
+ FUTURE_MTIME_TOLERANCE_SECONDS = 300
+ 
+ 

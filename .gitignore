@@ -1,0 +1,24 @@
+# ── Secrets ──
+session.har
+session*.har
+*.har
+
+# ── Runtime state ──
+run/
+logs/
+Logs/
+*.tmp
+*.gap-repair.tmp
+__pycache__/
+*.pyc
+platform_frame.json
+mt4_server_time.txt
+bridge_telemetry.json
+
+# ── Generated data ──
+Files/*.csv
+history/**/*.hst
+
+# ── Backups/scratch ──
+*.backup
+_KOVEER_BACKUP_*/
